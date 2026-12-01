@@ -5,7 +5,11 @@ from pathlib import Path
 import numpy as np
 import matplotlib.pyplot as plt
 import streamlit as st
-import pulp
+
+try:
+    import pulp
+except Exception:  # PuLP absent ou cassé : on utilisera SciPy
+    pulp = None
 
 st.set_page_config(
     page_title="OptiLinear | Solveur PL",
@@ -42,9 +46,7 @@ ILLUSTRATION = trouver_image("optimisation.png", "optimisation.jpg",
 MARINE = "#0B2D5B"
 BLEU = "#0F5FB5"
 CIEL = "#8DB8E8"
-CIEL_CLAIR = "#DCEBFA"
 JAUNE = "#E0A800"
-FOND = "#F2F6FB"
 BLANC = "#FFFFFF"
 BORD = "#D3DEEC"
 TEXTE = "#12263F"
@@ -376,6 +378,88 @@ def expr(a, b):
 
 
 # ----------------------------------------------------------------------
+# Résolution : PuLP (CBC) en priorité, SciPy (HiGHS) en secours
+# ----------------------------------------------------------------------
+def resoudre_pulp(mode, c1, c2, contraintes):
+    sens = pulp.LpMaximize if mode == "Maximisation" else pulp.LpMinimize
+    probleme = pulp.LpProblem("Optimisation", sens)
+
+    x = pulp.LpVariable("x", lowBound=0)
+    y = pulp.LpVariable("y", lowBound=0)
+
+    probleme += c1 * x + c2 * y
+
+    for a, b, signe, d in contraintes:
+        if signe == "<=":
+            probleme += a * x + b * y <= d
+        elif signe == ">=":
+            probleme += a * x + b * y >= d
+        else:
+            probleme += a * x + b * y == d
+
+    probleme.solve(pulp.PULP_CBC_CMD(msg=False))
+    statut = pulp.LpStatus[probleme.status]
+
+    if statut == "Optimal":
+        vx = float(pulp.value(x))
+        vy = float(pulp.value(y))
+        return statut, vx, vy, c1 * vx + c2 * vy
+    return statut, None, None, None
+
+
+def resoudre_scipy(mode, c1, c2, contraintes):
+    from scipy.optimize import linprog
+
+    signe_obj = -1.0 if mode == "Maximisation" else 1.0
+    c = [signe_obj * c1, signe_obj * c2]
+
+    A_ub, b_ub, A_eq, b_eq = [], [], [], []
+    for a, b, signe, d in contraintes:
+        if signe == "<=":
+            A_ub.append([a, b]); b_ub.append(d)
+        elif signe == ">=":
+            A_ub.append([-a, -b]); b_ub.append(-d)
+        else:
+            A_eq.append([a, b]); b_eq.append(d)
+
+    res = linprog(
+        c,
+        A_ub=A_ub or None, b_ub=b_ub or None,
+        A_eq=A_eq or None, b_eq=b_eq or None,
+        bounds=[(0, None), (0, None)],
+        method="highs"
+    )
+
+    if res.status == 0:
+        vx, vy = float(res.x[0]), float(res.x[1])
+        return "Optimal", vx, vy, c1 * vx + c2 * vy
+    if res.status == 2:
+        return "Infeasible", None, None, None
+    if res.status == 3:
+        return "Unbounded", None, None, None
+    return f"Erreur ({res.message})", None, None, None
+
+
+def resoudre(mode, c1, c2, contraintes):
+    """Retourne (statut, x, y, z, nom_du_solveur, avertissement)."""
+    avertissement = None
+
+    if pulp is not None:
+        try:
+            statut, vx, vy, z = resoudre_pulp(mode, c1, c2, contraintes)
+            return statut, vx, vy, z, "PuLP (CBC)", None
+        except Exception as e:
+            avertissement = (f"PuLP indisponible sur ce serveur "
+                             f"({type(e).__name__} : {e}). "
+                             f"Résolution assurée par SciPy.")
+    else:
+        avertissement = "PuLP non installé. Résolution assurée par SciPy."
+
+    statut, vx, vy, z = resoudre_scipy(mode, c1, c2, contraintes)
+    return statut, vx, vy, z, "SciPy (HiGHS)", avertissement
+
+
+# ----------------------------------------------------------------------
 # Méthode graphique
 # ----------------------------------------------------------------------
 def est_admissible(x, y, contraintes, tol=1e-7):
@@ -551,7 +635,7 @@ st.markdown(f"""
         <span class="tag">Recherche opérationnelle</span>
         <h1>Opti<span>Linear</span></h1>
         <p>Modélisez, résolvez et visualisez vos programmes linéaires à deux
-        variables : méthode graphique et solveur CBC (PuLP).</p>
+        variables : méthode graphique et solveur d'optimisation.</p>
     </div>
     <div class="hero-auteur">
         {avatar_html("photo-hero")}
@@ -583,7 +667,7 @@ if ILLUSTRATION:
                     <div class="ill-point"><span class="ico">💡</span>
                         Modéliser le problème</div>
                     <div class="ill-point"><span class="ico">⚙️</span>
-                        Résoudre avec le solveur CBC</div>
+                        Résoudre avec un solveur</div>
                     <div class="ill-point"><span class="ico">✅</span>
                         Valider la solution optimale</div>
                 </div>
@@ -651,53 +735,29 @@ lancer = st.button("▶  Résoudre le problème", type="primary")
 # ======================================================================
 if lancer:
 
-    sens = (pulp.LpMaximize if mode == "Maximisation"
-            else pulp.LpMinimize)
-
-    probleme = pulp.LpProblem("Optimisation", sens)
-
-    # Variables de décision (borne inférieure passée en positionnel :
-    # compatible avec toutes les versions de PuLP)
-    x = pulp.LpVariable("x", 0)
-    y = pulp.LpVariable("y", 0)
-
-    # Fonction objectif
-    probleme += c1 * x + c2 * y
-
-    # Contraintes
-    for a, b, signe, d in contraintes:
-        if signe == "<=":
-            probleme += a * x + b * y <= d
-        elif signe == ">=":
-            probleme += a * x + b * y >= d
-        else:
-            probleme += a * x + b * y == d
-
-    # Résolution avec CBC (binaire fourni avec PuLP)
-    try:
-        probleme.solve(pulp.PULP_CBC_CMD(msg=False))
-    except pulp.PulpSolverError as e:
-        st.error(f"Erreur du solveur CBC : {e}")
-        st.stop()
+    statut, vx, vy, vz, solveur, avertissement = resoudre(
+        mode, c1, c2, contraintes
+    )
 
     # ------------------------------------------------------------------
     # 03. Résultats
     # ------------------------------------------------------------------
     section(3, "Résultats")
 
-    statut = pulp.LpStatus[probleme.status]
+    if avertissement:
+        st.info(avertissement)
+
     solution = None
 
     if statut == "Optimal":
-        st.success("Solution optimale trouvée.")
+        st.success(f"Solution optimale trouvée · solveur : {solveur}")
 
         col1, col2, col3 = st.columns(3)
-        col1.metric("Variable x", round(float(pulp.value(x)), 4))
-        col2.metric("Variable y", round(float(pulp.value(y)), 4))
-        col3.metric("Valeur optimale Z",
-                    round(float(pulp.value(probleme.objective)), 4))
+        col1.metric("Variable x", round(vx, 4))
+        col2.metric("Variable y", round(vy, 4))
+        col3.metric("Valeur optimale Z", round(vz, 4))
 
-        solution = (pulp.value(x), pulp.value(y))
+        solution = (vx, vy)
 
     elif statut == "Infeasible":
         st.error("Problème infaisable : aucune solution ne vérifie "
@@ -754,10 +814,7 @@ if lancer:
                 st.info("Aucun sommet admissible.")
 
         if solution is not None:
-            st.success(
-                f"Valeur optimale : "
-                f"{pulp.value(probleme.objective):.4f}"
-            )
+            st.success(f"Valeur optimale : {vz:.4f}")
 
     except Exception as e:
         st.error(f"Erreur graphique : {e}")
